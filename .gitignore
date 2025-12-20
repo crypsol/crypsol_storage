@@ -1,0 +1,33 @@
+# Build artifacts
+/target/
+debug/
+release/
+
+# Cargo lock for library crates
+# Cargo.lock
+
+# Environment files
+.env
+.env.local
+.env.production
+!example.env
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.bak
+*.backup
+
+# Log files
+*.log
+logs/
+
