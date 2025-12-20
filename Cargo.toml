@@ -8,7 +8,7 @@ description  = "AWS S3 storage library for Rust services with image processing, 
 readme       = "README.md"
 repository   = "https://github.com/crypsol/crypsol_storage"
 documentation = "https://docs.rs/crypsol_storage"
-keywords     = ["storage", "aws", "s3", "images", "tokio", "async"]
+keywords     = ["storage", "aws", "s3", "images", "async"]
 categories   = ["asynchronous", "web-programming", "multimedia::images"]
 
 [package.metadata.docs.rs]
