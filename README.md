@@ -1,247 +1,285 @@
 # Crypsol Storage
 
-A production-ready AWS S3 storage library for Rust services with image processing, validation, and thumbnail generation.
+Multi-cloud storage library for Rust. Upload files, process images, generate thumbnails — works with AWS S3, GCS, Azure Blob, Cloudflare R2, MinIO, and local filesystem.
 
 [![Crates.io](https://img.shields.io/crates/v/crypsol_storage.svg)](https://crates.io/crates/crypsol_storage)
-[![Documentation](https://docs.rs/crypsol_storage/badge.svg)](https://docs.rs/crypsol_storage)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![docs.rs](https://docs.rs/crypsol_storage/badge.svg)](https://docs.rs/crypsol_storage)
+[![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ## Features
 
-- **Image Upload with Processing**: Automatic resizing and thumbnail generation
-- **Multiple Format Support**: JPEG, PNG, GIF, WebP
-- **High-Quality Resizing**: Uses Lanczos3 filter for optimal quality
-- **Configurable Dimensions**: Customize image and thumbnail sizes
-- **File Validation**: Content-type and file size validation
-- **Presigned URLs**: Generate temporary access URLs for private objects
-- **Async/Await**: Built on Tokio for high-performance async operations
-- **Serde Support**: Optional serialization support for API responses
+- Upload any file — PDFs, videos, ZIPs, whatever you need
+- Image processing with automatic resize and thumbnail generation (Lanczos3)
+- Supports JPEG, PNG, GIF, WebP
+- Presigned GET/PUT URLs for temporary access (S3)
+- File size, image dimension, and content-type validation
+- `test_connection()` on every backend — verify credentials and reachability before serving traffic
+- Fully async with Tokio
+- Optional serde support for API responses
 
 ## Installation
 
-Add to your `Cargo.toml`:
-
 ```toml
 [dependencies]
-crypsol_storage = "0.1"
+crypsol_storage = "0.2"
 ```
 
-With Serde support:
+Feature flags:
+
+| Flag    | Default | Description |
+|---------|---------|-------------|
+| `s3`    | **yes** | AWS S3 / R2 / MinIO |
+| `gcs`   | no      | Google Cloud Storage |
+| `azure` | no      | Azure Blob Storage |
+| `local` | no      | Local filesystem (dev/testing) |
+| `serde` | no      | `Serialize`/`Deserialize` on result types |
 
 ```toml
-[dependencies]
-crypsol_storage = { version = "0.1", features = ["serde"] }
+crypsol_storage = { version = "0.2", features = ["s3", "local", "serde"] }
 ```
 
-## Environment Variables
+## Usage
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `S3_AWS_ACCESS_KEY` | Yes | - | AWS Access Key ID |
-| `S3_AWS_SECRET_KEY` | Yes | - | AWS Secret Access Key |
-| `S3_AWS_REGION` | No | `us-east-1` | AWS Region |
-| `S3_BUCKET_NAME` | No | `crypsol-storage` | S3 Bucket Name |
-| `S3_PUBLIC_BASE_URL` | No | Auto-generated | CDN or custom domain URL |
-| `S3_MAX_FILE_SIZE_MB` | No | `5` | Maximum file size in MB |
-
-## Quick Start
-
-### Upload Image with Thumbnail
+### Setting up a backend
 
 ```rust
-use crypsol_storage::{upload_image_with_config, ImageUploadConfig, Error};
+use crypsol_storage::{S3Backend, StorageConfig, StorageService};
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
-    // Read image bytes
-    let image_data = std::fs::read("photo.jpg")?;
-    
-    // Upload with default config (200x200 main, 50x50 thumbnail)
-    let config = ImageUploadConfig::default();
-    let result = upload_image_with_config(&image_data, "image/jpeg", &config).await?;
-    
-    println!("Image URL: {}", result.url);
-    println!("Thumbnail URL: {}", result.thumbnail_url);
-    
-    Ok(())
-}
+let backend = S3Backend::builder()
+    .region("us-east-1")
+    .bucket("my-bucket")
+    .credentials("AKID...", "secret...")
+    .build()?;
+
+let service = StorageService::new(backend, StorageConfig::default());
 ```
 
-### Upload with Custom Dimensions
+R2, MinIO, or any S3-compatible service — just pass an endpoint:
 
 ```rust
-use crypsol_storage::{upload_image_with_config, ImageUploadConfig};
+let backend = S3Backend::builder()
+    .region("auto")
+    .bucket("my-bucket")
+    .credentials("key", "secret")
+    .endpoint("https://account.r2.cloudflarestorage.com")
+    .public_base_url("https://cdn.example.com")
+    .build()?;
+```
 
+### Uploading images
+
+Images are resized and a thumbnail is generated automatically.
+
+```rust
+use crypsol_storage::ImageUploadConfig;
+
+// Default: 200x200 main, 50x50 thumbnail
+let result = service
+    .upload_image_with_config(&image_bytes, "image/jpeg", &ImageUploadConfig::default())
+    .await?;
+
+println!("Image:     {}", result.url);
+println!("Thumbnail: {}", result.thumbnail_url);
+```
+
+Custom dimensions:
+
+```rust
 let config = ImageUploadConfig {
     width: 800,
     height: 600,
     thumbnail_width: 150,
     thumbnail_height: 150,
-    folder: "products".to_string(),
+    folder: "products".into(),
     maintain_aspect_ratio: true,
 };
 
-let result = upload_image_with_config(&image_data, "image/png", &config).await?;
+let result = service
+    .upload_image_with_config(&data, "image/png", &config)
+    .await?;
 ```
 
-### Upload with Custom S3 Key
+### Uploading files
+
+Any file type works — PDF, MP4, ZIP, DOCX, etc. No processing, just a straight upload.
 
 ```rust
-use crypsol_storage::upload_image_with_key;
+let result = service
+    .upload_file(&pdf_bytes, "application/pdf", "documents", "pdf")
+    .await?;
 
-// Full control over the S3 path
-let result = upload_image_with_key(
-    &image_data,
-    "image/jpeg",
-    "users/123/profile.jpg",  // Custom key
-    200,   // width
-    200,   // height
-    50,    // thumbnail_width
-    50,    // thumbnail_height
-).await?;
+let result = service
+    .upload_file(&video, "video/mp4", "media", "mp4")
+    .await?;
 ```
 
-### Upload Raw File (No Processing)
+### Download and delete
 
 ```rust
-use crypsol_storage::upload_file;
+let file = service.download_object("docs/2026/03/28/report.pdf").await?;
+println!("{} bytes", file.data.len());
 
-let pdf_data = std::fs::read("document.pdf")?;
-let result = upload_file(&pdf_data, "application/pdf", "documents", "pdf").await?;
+service.delete_file("docs/2026/03/28/report.pdf").await?;
 
-println!("File URL: {}", result.url);
+// Images: deletes both main and thumbnail
+service.delete_image_with_thumbnail("profiles/2026/03/28/avatar.jpg").await?;
 ```
 
-### Delete Image with Thumbnail
+### Presigned URLs (S3 only)
 
 ```rust
-use crypsol_storage::delete_image_with_thumbnail;
+let url = service.presigned_get_url("private/doc.pdf", 3600).await?;
 
-// Deletes both main image and thumbnail
-delete_image_with_thumbnail("profiles/2025/01/21/abc123.jpg").await?;
+let upload = service
+    .presigned_upload_url("uploads/file.pdf", "application/pdf", 3600)
+    .await?;
 ```
 
-### Check if File Exists
+### Connection check
+
+Verify that credentials are valid and the bucket is reachable before serving traffic:
 
 ```rust
-use crypsol_storage::file_exists;
-
-if file_exists("profiles/2025/01/21/abc123.jpg").await? {
-    println!("File exists!");
-}
+service.test_connection().await?;
 ```
 
-### Generate Presigned URL
+## Other backends
+
+### Google Cloud Storage
 
 ```rust
-use crypsol_storage::generate_presigned_url;
+use crypsol_storage::{GcsBackend, StorageService, StorageConfig};
 
-// Generate URL valid for 1 hour (3600 seconds)
-let url = generate_presigned_url("private/document.pdf", 3600).await?;
-println!("Temporary URL: {}", url);
+// Using Application Default Credentials (ADC)
+let backend = GcsBackend::builder()
+    .bucket("my-gcs-bucket")
+    .build()
+    .await?;
+let service = StorageService::new(backend, StorageConfig::default());
 ```
 
-### Extract Key from URL
+Or authenticate with a service-account JSON key directly:
 
 ```rust
-use crypsol_storage::extract_key_from_url;
-
-let url = "https://bucket.s3.us-east-1.amazonaws.com/profiles/image.jpg";
-if let Some(key) = extract_key_from_url(url) {
-    println!("Key: {}", key);  // "profiles/image.jpg"
-}
+let json = std::fs::read_to_string("service-account.json")?;
+let backend = GcsBackend::builder()
+    .bucket("my-gcs-bucket")
+    .credentials_json(json)
+    .build()
+    .await?;
 ```
 
-## Validation
-
-### Content Type Validation
+### Azure Blob Storage
 
 ```rust
-use crypsol_storage::{validate_content_type, ALLOWED_IMAGE_TYPES};
+use crypsol_storage::{AzureBackend, StorageService, StorageConfig};
 
-// Check if content type is allowed
-validate_content_type("image/jpeg")?;  // Ok
-validate_content_type("application/pdf")?;  // Error
-
-// Allowed types: image/jpeg, image/png, image/gif, image/webp
-println!("Allowed types: {:?}", ALLOWED_IMAGE_TYPES);
+let backend = AzureBackend::builder()
+    .account("myaccount")
+    .container("mycontainer")
+    .access_key("base64key...")
+    .build()?;
+let service = StorageService::new(backend, StorageConfig::default());
 ```
 
-### File Size Validation
+### Local filesystem
+
+Good for development and tests.
 
 ```rust
-use crypsol_storage::{validate_file_size, get_max_file_size};
+use crypsol_storage::{LocalBackend, StorageService, StorageConfig};
 
-let file_size = 2 * 1024 * 1024;  // 2MB
-validate_file_size(file_size)?;  // Ok if under limit
-
-println!("Max size: {} bytes", get_max_file_size());
+let backend = LocalBackend::new("/tmp/storage", "http://localhost:8080/files");
+let service = StorageService::new(backend, StorageConfig::default());
 ```
 
-## Error Handling
+## Configuration
+
+All limits are controlled through `StorageConfig`:
+
+| Field                   | Default            | Description |
+|-------------------------|--------------------|-------------|
+| `max_file_size`         | 5 MB               | Max upload size |
+| `max_download_size`     | 100 MB             | Max download size |
+| `max_image_alloc`       | 50 MB              | Max decoded image memory |
+| `max_image_dimension`   | 10,000 px          | Max image dimension (input and output) |
+| `default_cache_control` | `max-age=31536000` | Cache-Control header for uploads |
+
+If you want users to control upload size via env in your app:
+
+```rust
+let max_upload_mb: usize = std::env::var("STORAGE_MAX_UPLOAD_MB")
+    .ok()
+    .and_then(|v| v.parse::<usize>().ok())
+    .unwrap_or(5);
+
+let config = StorageConfig {
+    max_file_size: max_upload_mb * 1024 * 1024,
+    ..StorageConfig::default()
+};
+```
+
+## Environment variables
+
+Credentials are passed through builders, not read from env directly. Most apps will load them from the environment though — see [`example.env`](example.env) for a template.
+
+```rust
+let backend = S3Backend::builder()
+    .region(&std::env::var("STORAGE_S3_REGION").unwrap())
+    .bucket(&std::env::var("STORAGE_S3_BUCKET").unwrap())
+    .credentials(
+        &std::env::var("STORAGE_S3_ACCESS_KEY").unwrap(),
+        &std::env::var("STORAGE_S3_SECRET_KEY").unwrap(),
+    )
+    .build()?;
+```
+
+| Variable | Backend | Required | Description |
+|----------|---------|----------|-------------|
+| `STORAGE_S3_REGION` | S3 / R2 / MinIO | yes | Region (`us-east-1`, `auto` for R2) |
+| `STORAGE_S3_BUCKET` | S3 / R2 / MinIO | yes | Bucket name |
+| `STORAGE_S3_ACCESS_KEY` | S3 / R2 / MinIO | yes | Access key ID |
+| `STORAGE_S3_SECRET_KEY` | S3 / R2 / MinIO | yes | Secret access key |
+| `STORAGE_S3_ENDPOINT` | R2 / MinIO | no | Custom endpoint URL |
+| `STORAGE_S3_PUBLIC_URL` | S3 / R2 / MinIO | no | Public URL override (CDN) |
+| `GOOGLE_APPLICATION_CREDENTIALS` | GCS | no | Path to service-account JSON (ADC) |
+| `STORAGE_GCS_CREDENTIALS_JSON` | GCS | no | Raw service-account JSON string |
+| `STORAGE_GCS_BUCKET` | GCS | yes | Bucket name |
+| `STORAGE_GCS_PUBLIC_URL` | GCS | no | Public URL override |
+| `STORAGE_AZURE_ACCOUNT` | Azure | yes | Account name |
+| `STORAGE_AZURE_CONTAINER` | Azure | yes | Container name |
+| `STORAGE_AZURE_ACCESS_KEY` | Azure | yes | Account key |
+| `STORAGE_AZURE_PUBLIC_URL` | Azure | no | Public URL override |
+| `STORAGE_LOCAL_BASE_DIR` | Local | yes | Storage directory |
+| `STORAGE_LOCAL_PUBLIC_URL` | Local | yes | Base URL for file access |
+
+## Error handling
 
 ```rust
 use crypsol_storage::Error;
 
-match upload_image_with_config(&data, content_type, &config).await {
+match service.upload_image_with_config(&data, ct, &cfg).await {
     Ok(result) => println!("Uploaded: {}", result.url),
-    Err(Error::InvalidFileType(got, allowed)) => {
-        println!("Invalid type: {}. Allowed: {}", got, allowed);
-    }
-    Err(Error::FileTooLarge(size, max)) => {
-        println!("File too large: {} bytes (max: {})", size, max);
-    }
-    Err(Error::ImageProcessing(msg)) => {
-        println!("Image processing failed: {}", msg);
-    }
-    Err(Error::AwsS3(msg)) => {
-        println!("S3 error: {}", msg);
-    }
-    Err(e) => println!("Error: {}", e),
+    Err(Error::InvalidFileType(got, _)) => eprintln!("Bad type: {got}"),
+    Err(Error::FileTooLarge(size, max)) => eprintln!("Too large: {size}/{max}"),
+    Err(Error::InvalidDimensions(w, h, max)) => eprintln!("{w}x{h} exceeds {max}"),
+    Err(Error::ImageProcessing(msg)) => eprintln!("Image error: {msg}"),
+    Err(Error::Backend(msg)) => eprintln!("Backend: {msg}"),
+    Err(e) => eprintln!("{e}"),
 }
 ```
 
-## S3 Bucket Configuration
+## Backend parity
 
-### Required IAM Permissions
+Not every backend supports every feature:
 
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "s3:PutObject",
-                "s3:GetObject",
-                "s3:DeleteObject",
-                "s3:HeadObject"
-            ],
-            "Resource": "arn:aws:s3:::your-bucket-name/*"
-        }
-    ]
-}
-```
-
-### CORS Configuration (for browser uploads)
-
-```json
-[
-    {
-        "AllowedHeaders": ["*"],
-        "AllowedMethods": ["GET", "PUT", "POST", "DELETE", "HEAD"],
-        "AllowedOrigins": ["https://your-domain.com"],
-        "ExposeHeaders": ["ETag"],
-        "MaxAgeSeconds": 3600
-    }
-]
-```
+| Capability            | S3  | GCS     | Azure   | Local   |
+|-----------------------|-----|---------|---------|---------|
+| Upload headers        | yes | yes     | partial | no      |
+| Download content-type | yes | yes     | no      | guessed |
+| Presigned URLs        | yes | no      | no      | no      |
+| test_connection()     | yes | yes     | yes     | yes     |
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
-
-## Author
-
-Zuhair Thabit - [admin@crypsol.tech](mailto:admin@crypsol.tech)
-
+MIT — see [LICENSE](LICENSE).
