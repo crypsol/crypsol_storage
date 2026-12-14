@@ -9,9 +9,16 @@ Multi-cloud storage library for Rust. Upload files, process images, generate thu
 ## Features
 
 - Upload any file — PDFs, videos, ZIPs, whatever you need
-- Image processing with automatic resize and thumbnail generation (Lanczos3)
+- Image processing with automatic resize and thumbnail generation: SIMD Lanczos3 resize, EXIF
+  orientation applied, exact / contain / cover (crop) fitting, configurable JPEG quality
+- Image work runs on Tokio's blocking pool, so an upload never stalls other requests on the
+  same async worker, with a bounded number of images processed at once
+- Declared content type must match the real image format (blocks polyglot uploads)
 - Supports JPEG, PNG, GIF, WebP
-- Presigned GET/PUT URLs for temporary access (S3)
+- Download size limits enforced before the body is read (all backends)
+- S3: IAM role / default credential chain, timeouts and retries, SSE-S3 / SSE-KMS
+- Presigned GET/PUT URLs for temporary access (S3); presigned PUTs bind size, encryption and
+  `Content-Disposition`
 - File size, image dimension, and content-type validation
 - `test_connection()` on every backend — verify credentials and reachability before serving traffic
 - Fully async with Tokio
@@ -21,7 +28,7 @@ Multi-cloud storage library for Rust. Upload files, process images, generate thu
 
 ```toml
 [dependencies]
-crypsol_storage = "0.2"
+crypsol_storage = "0.3"
 ```
 
 Feature flags:
@@ -35,12 +42,30 @@ Feature flags:
 | `serde` | no      | `Serialize`/`Deserialize` on result types |
 
 ```toml
-crypsol_storage = { version = "0.2", features = ["s3", "local", "serde"] }
+crypsol_storage = { version = "0.3", features = ["s3", "local", "serde"] }
 ```
 
 ## Usage
 
 ### Setting up a backend
+
+On AWS (EC2, ECS, Lambda) use the default credential chain so no static keys are needed:
+
+```rust
+use std::time::Duration;
+use crypsol_storage::{S3Backend, S3Encryption};
+
+let backend = S3Backend::builder()
+    .region("me-central-1")
+    .bucket("my-bucket")
+    .server_side_encryption(S3Encryption::Kms { key_id: None })
+    .timeouts(Duration::from_secs(30), Duration::from_secs(90)) // per attempt, whole call
+    .max_attempts(3)
+    .build_with_default_credentials()
+    .await?;
+```
+
+With static keys:
 
 ```rust
 use crypsol_storage::{S3Backend, StorageConfig, StorageService};
@@ -91,13 +116,36 @@ let config = ImageUploadConfig {
     thumbnail_width: 150,
     thumbnail_height: 150,
     folder: "products".into(),
-    maintain_aspect_ratio: true,
+    maintain_aspect_ratio: true, // fit inside the box
+    crop_to_fill: false,         // true: fill the box and crop the overflow (avatars, cards)
+    jpeg_quality: 85,
 };
 
 let result = service
     .upload_image_with_config(&data, "image/png", &config)
     .await?;
 ```
+
+Fixed, caller-chosen key (for example one avatar per user), resized exactly:
+
+```rust
+let result = service
+    .upload_image_with_key(&data, "image/jpeg", "avatars/user-42.jpg", 200, 200, 50, 50)
+    .await?;
+```
+
+The two image methods differ on failure because one may overwrite existing objects:
+
+- `upload_image_with_config` writes to a new unique key: image and thumbnail are stored
+  concurrently, and if one fails the other is deleted. Cache-Control is
+  `default_cache_control` (one year by default).
+- `upload_image_with_key` may overwrite an existing image, so it never deletes: the thumbnail
+  is written first, then the image. If the thumbnail fails nothing changed; if the image fails
+  the old image stays next to a new thumbnail. The error is returned and a retry converges.
+  Cache-Control is `overwrite_cache_control` (`no-cache` by default) so caches revalidate.
+
+The thumbnail key inserts `_thumb` before the extension of the last path segment:
+`users/john.doe/avatar.png` becomes `users/john.doe/avatar_thumb.png`.
 
 ### Uploading files
 
@@ -130,10 +178,23 @@ service.delete_image_with_thumbnail("profiles/2026/03/28/avatar.jpg").await?;
 ```rust
 let url = service.presigned_get_url("private/doc.pdf", 3600).await?;
 
+// The client declares the exact size up front; it must be at most `max_file_size`.
 let upload = service
-    .presigned_upload_url("uploads/file.pdf", "application/pdf", 3600)
+    .presigned_upload_url("uploads/file.pdf", "application/pdf", pdf_len, 3600)
     .await?;
+
+// The signature covers these headers, so the client must send every one of them with
+// its PUT (e.g. content-type, content-length, content-disposition, SSE headers).
+for (name, value) in &upload.required_headers {
+    println!("{name}: {value}");
+}
 ```
+
+The signed request binds `Content-Type`, the exact `Content-Length`, the backend's
+server-side encryption (and KMS key id), and `Content-Disposition: attachment` for anything
+that is not an allowed image type. Browsers set `Content-Length` themselves (`fetch`/XHR do not
+allow setting it), so from a browser send the other headers explicitly. GCS, Azure and local
+return `Error::PresignNotSupported`.
 
 ### Connection check
 
@@ -201,9 +262,19 @@ All limits are controlled through `StorageConfig`:
 |-------------------------|--------------------|-------------|
 | `max_file_size`         | 5 MB               | Max upload size |
 | `max_download_size`     | 100 MB             | Max download size |
-| `max_image_alloc`       | 50 MB              | Max decoded image memory |
+| `max_image_alloc`       | 50 MB              | Max decoded image memory; each output also needs `width * height * 4` bytes within it |
 | `max_image_dimension`   | 10,000 px          | Max image dimension (input and output) |
-| `default_cache_control` | `max-age=31536000` | Cache-Control header for uploads |
+| `default_cache_control` | `max-age=31536000` | Cache-Control for uploads under generated keys |
+| `overwrite_cache_control` | `no-cache`       | Cache-Control for `upload_image_with_key` (keys that may be overwritten) |
+| `strict_content_type`   | `true`             | Reject images whose real format differs from the declared type |
+| `max_concurrent_image_jobs` | CPU parallelism (at least 1) | Images processed at once; further uploads wait asynchronously |
+
+Keys passed to any method are validated: no empty, `.` or `..` segments, no leading `/`,
+no backslashes or control characters, at most 1024 bytes (`Error::InvalidKey`).
+
+Public URLs percent-encode each key segment (everything except RFC 3986 unreserved characters
+and `/`), so keys containing spaces, `#`, `?` or non-ASCII characters stay valid URLs;
+`extract_key_from_url` decodes them back.
 
 If you want users to control upload size via env in your app:
 
@@ -264,6 +335,8 @@ match service.upload_image_with_config(&data, ct, &cfg).await {
     Err(Error::FileTooLarge(size, max)) => eprintln!("Too large: {size}/{max}"),
     Err(Error::InvalidDimensions(w, h, max)) => eprintln!("{w}x{h} exceeds {max}"),
     Err(Error::ImageProcessing(msg)) => eprintln!("Image error: {msg}"),
+    Err(Error::NotFound(key)) => eprintln!("No such object: {key}"),
+    Err(Error::InvalidKey(msg)) => eprintln!("Bad key: {msg}"),
     Err(Error::Backend(msg)) => eprintln!("Backend: {msg}"),
     Err(e) => eprintln!("{e}"),
 }
@@ -276,9 +349,15 @@ Not every backend supports every feature:
 | Capability            | S3  | GCS     | Azure   | Local   |
 |-----------------------|-----|---------|---------|---------|
 | Upload headers        | yes | yes     | partial | no      |
-| Download content-type | yes | yes     | no      | guessed |
+| Download content-type | yes | yes     | yes     | guessed |
 | Presigned URLs        | yes | no      | no      | no      |
+| `Error::NotFound`     | yes | yes     | yes     | yes     |
+| Size limit before read| yes | yes     | yes     | yes     |
+| Server-side encryption| yes | provider default | provider default | no |
 | test_connection()     | yes | yes     | yes     | yes     |
+
+GCS, Azure and local treat deleting a missing object as success. On Azure a missing container
+is reported as `Error::Backend`, never as a missing object.
 
 ## License
 

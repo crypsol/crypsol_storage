@@ -28,4 +28,10 @@ pub enum Error {
 
     #[error("Presigned URLs are not supported by this backend")]
     PresignNotSupported,
+
+    #[error("Object not found: {0}")]
+    NotFound(String),
+
+    #[error("Invalid storage key: {0}")]
+    InvalidKey(String),
 }

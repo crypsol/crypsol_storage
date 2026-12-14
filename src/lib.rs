@@ -56,14 +56,14 @@ pub use error::Error;
 pub use service::StorageService;
 pub use traits::StorageBackend;
 pub use types::{
-    ALLOWED_IMAGE_TYPES, DownloadResult, FileUploadResult, ImageUploadConfig,
-    MAX_PRESIGN_EXPIRY_SECS, PROFILE_IMAGE_SIZE, PresignedUploadResult, PutOptions,
+    ALLOWED_IMAGE_TYPES, DEFAULT_JPEG_QUALITY, DownloadResult, FileUploadResult, ImageUploadConfig,
+    MAX_KEY_BYTES, MAX_PRESIGN_EXPIRY_SECS, PROFILE_IMAGE_SIZE, PresignedUploadResult, PutOptions,
     RawDownloadResult, THUMBNAIL_SIZE, UploadResult, generate_storage_key, generate_thumbnail_key,
-    validate_content_type, validate_expiry, validate_file_size,
+    validate_content_type, validate_expiry, validate_file_size, validate_key,
 };
 
 #[cfg(feature = "s3")]
-pub use backends::s3::{S3Backend, S3BackendBuilder};
+pub use backends::s3::{S3Backend, S3BackendBuilder, S3Encryption};
 
 #[cfg(feature = "gcs")]
 pub use backends::gcs::{GcsBackend, GcsBackendBuilder, GcsCredentials};

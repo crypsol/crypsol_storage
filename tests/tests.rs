@@ -128,6 +128,29 @@ fn test_generate_thumbnail_key_multiple_dots() {
     assert_eq!(thumb, "profiles/2025/01/21/file.name_thumb.jpg");
 }
 
+#[test]
+fn test_generate_thumbnail_key_ignores_dots_in_parent_segments() {
+    assert_eq!(
+        generate_thumbnail_key("users/john.doe/avatar"),
+        "users/john.doe/avatar_thumb"
+    );
+    assert_eq!(
+        generate_thumbnail_key("users/john.doe/avatar.png"),
+        "users/john.doe/avatar_thumb.png"
+    );
+    assert_eq!(generate_thumbnail_key("v1.2/a"), "v1.2/a_thumb");
+}
+
+#[test]
+fn test_generate_thumbnail_key_dotfiles() {
+    assert_eq!(generate_thumbnail_key("a/.hidden"), "a/.hidden_thumb");
+    assert_eq!(generate_thumbnail_key(".hidden"), ".hidden_thumb");
+    assert_eq!(
+        generate_thumbnail_key("a/.hidden.png"),
+        "a/.hidden_thumb.png"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Struct construction
 // ---------------------------------------------------------------------------
@@ -151,6 +174,8 @@ fn test_storage_config_default() {
     assert_eq!(config.max_image_alloc, 50 * 1024 * 1024);
     assert_eq!(config.max_image_dimension, 10_000);
     assert_eq!(config.default_cache_control, "max-age=31536000");
+    assert_eq!(config.overwrite_cache_control, "no-cache");
+    assert!(config.max_concurrent_image_jobs >= 1);
 }
 
 #[test]
@@ -182,6 +207,7 @@ fn test_presigned_upload_result_fields() {
         key: "uploads/file.pdf".to_string(),
         public_url: "https://cdn.example.com/uploads/file.pdf".to_string(),
         expires_at: 1700000000,
+        required_headers: vec![("content-length".to_string(), "42".to_string())],
     };
     assert!(!result.presigned_url.is_empty());
     assert!(result.expires_at > 0);
@@ -285,6 +311,79 @@ mod local_tests {
         let (service, _dir) = make_service();
         let key = service.extract_key_from_url("http://localhost:9999/files/my/file.jpg");
         assert_eq!(key, Some("my/file.jpg".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_local_public_url_round_trips_special_characters() {
+        let (service, _dir) = make_service();
+        assert_eq!(
+            service.public_url("dir/a b#c?.jpg"),
+            "http://localhost:9999/files/dir/a%20b%23c%3F.jpg"
+        );
+        for key in [
+            "dir/with space.jpg",
+            "dir/hash#tag.jpg",
+            "dir/what?.jpg",
+            "caf\u{e9}/\u{65e5}\u{672c}.png",
+            "dir/100%.txt",
+        ] {
+            let url = service.public_url(key);
+            assert!(!url.contains([' ', '#', '?']) && url.is_ascii(), "{url}");
+            assert_eq!(
+                service.extract_key_from_url(&url).as_deref(),
+                Some(key),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_presigned_upload_validates_declared_length() {
+        let (service, _dir) = make_service();
+        let max = service.config().max_file_size as u64;
+        let err = service
+            .presigned_upload_url("uploads/a.pdf", "application/pdf", max + 1, 600)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::FileTooLarge(..)), "{err:?}");
+        let err = service
+            .presigned_upload_url("uploads/a.pdf", "application/pdf", max, 600)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PresignNotSupported), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_rejects_outputs_above_the_memory_budget() {
+        let (service, _dir) = make_service();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(20, 20)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+
+        // 10000x10000 RGBA is ~381 MiB, far above the default 50 MiB budget.
+        let err = service
+            .upload_image_with_key(&jpeg, "image/jpeg", "t/a.jpg", 10_000, 10_000, 50, 50)
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, Error::ImageProcessing(m) if m.contains("max_image_alloc")));
+
+        let tight = StorageService::new(
+            LocalBackend::new(service.backend().base_dir(), "http://localhost:9999/files"),
+            StorageConfig {
+                max_image_alloc: 1_000,
+                ..StorageConfig::default()
+            },
+        );
+        let err = tight
+            .upload_image_with_key(&jpeg, "image/jpeg", "t/b.jpg", 10, 10, 20, 20)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::ImageProcessing(m) if m.contains("20x20")),
+            "thumbnail is checked too: {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -403,5 +502,95 @@ mod local_tests {
         let backend = LocalBackend::new(dir.path(), "http://localhost:9999/files");
         let service = StorageService::new(backend, StorageConfig::default());
         assert!(service.test_connection().await.is_ok());
+    }
+}
+
+#[cfg(feature = "s3")]
+mod s3_presign_tests {
+    use super::*;
+
+    fn service(encryption: Option<S3Encryption>) -> StorageService<S3Backend> {
+        let mut builder = S3Backend::builder()
+            .region("us-east-1")
+            .bucket("bucket")
+            .credentials("AKIDEXAMPLE", "secret");
+        if let Some(encryption) = encryption {
+            builder = builder.server_side_encryption(encryption);
+        }
+        StorageService::new(builder.build().unwrap(), StorageConfig::default())
+    }
+
+    fn signed_headers(url: &str) -> Vec<String> {
+        let query = url.split_once('?').unwrap().1;
+        let value = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("X-Amz-SignedHeaders="))
+            .unwrap();
+        value.split("%3B").map(String::from).collect()
+    }
+
+    fn header<'a>(result: &'a PresignedUploadResult, name: &str) -> Option<&'a str> {
+        result
+            .required_headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn test_presigned_put_signs_length_encryption_and_disposition() {
+        let service = service(Some(S3Encryption::Kms {
+            key_id: Some("key-1".into()),
+        }));
+        let result = service
+            .presigned_upload_url("uploads/a.pdf", "application/pdf", 1234, 600)
+            .await
+            .unwrap();
+        let signed = signed_headers(&result.presigned_url);
+        for name in [
+            "content-length",
+            "content-type",
+            "content-disposition",
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+        ] {
+            assert!(signed.iter().any(|s| s == name), "{name} in {signed:?}");
+        }
+        assert_eq!(header(&result, "content-length"), Some("1234"));
+        assert_eq!(header(&result, "content-type"), Some("application/pdf"));
+        assert_eq!(header(&result, "content-disposition"), Some("attachment"));
+        assert_eq!(
+            header(&result, "x-amz-server-side-encryption"),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            header(&result, "x-amz-server-side-encryption-aws-kms-key-id"),
+            Some("key-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presigned_put_lets_images_render_inline() {
+        let result = service(Some(S3Encryption::S3Managed))
+            .presigned_upload_url("uploads/a.png", "image/png", 10, 600)
+            .await
+            .unwrap();
+        let signed = signed_headers(&result.presigned_url);
+        assert!(signed.iter().any(|s| s == "content-length"), "{signed:?}");
+        assert!(!signed.iter().any(|s| s == "content-disposition"));
+        assert_eq!(header(&result, "content-disposition"), None);
+        assert_eq!(
+            header(&result, "x-amz-server-side-encryption"),
+            Some("AES256")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presigned_put_rejects_oversized_declared_length() {
+        let err = service(None)
+            .presigned_upload_url("uploads/a.pdf", "application/pdf", 6 * 1024 * 1024, 600)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::FileTooLarge(..)), "{err:?}");
     }
 }

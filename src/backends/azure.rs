@@ -1,12 +1,12 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 
-use azure_storage::StorageCredentials;
+use azure_storage::{ErrorKind, StorageCredentials};
 use azure_storage_blobs::prelude::*;
 
 use crate::error::Error;
-use crate::traits::StorageBackend;
-use crate::types::{PutOptions, RawDownloadResult};
+use crate::traits::{StorageBackend, ensure_within};
+use crate::types::{PutOptions, RawDownloadResult, encode_key_path};
 
 /// Azure Blob Storage backend.
 pub struct AzureBackend {
@@ -109,29 +109,51 @@ impl StorageBackend for AzureBackend {
     }
 
     async fn get_object(&self, key: &str) -> Result<RawDownloadResult, Error> {
-        let response = self
-            .container_client
-            .blob_client(key)
-            .get_content()
+        self.get_object_limited(key, u64::MAX).await
+    }
+
+    /// Reads the blob properties first (stored content type and size, so an oversized blob is
+    /// rejected before any body is read), then streams the body and stops once it exceeds the
+    /// limit, in case the blob was replaced in between.
+    async fn get_object_limited(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<RawDownloadResult, Error> {
+        let blob = self.container_client.blob_client(key);
+        let properties = blob
+            .get_properties()
             .await
-            .map_err(|e| Error::Backend(format!("Azure download failed: {e}")))?;
+            .map_err(|e| download_error(key, &e))?
+            .blob
+            .properties;
+        ensure_within(properties.content_length, max_bytes)?;
 
-        let len = response.len() as i64;
-
+        let mut data =
+            BytesMut::with_capacity(usize::try_from(properties.content_length).unwrap_or(0));
+        let mut pages = blob.get().into_stream();
+        while let Some(page) = pages.next().await {
+            let mut body = page.map_err(|e| download_error(key, &e))?.data;
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(|e| download_error(key, &e))?;
+                ensure_within((data.len() + chunk.len()) as u64, max_bytes)?;
+                data.extend_from_slice(&chunk);
+            }
+        }
+        let len = data.len() as i64;
         Ok(RawDownloadResult {
-            data: Bytes::from(response),
-            content_type: "application/octet-stream".to_string(),
+            data: data.freeze(),
+            content_type: properties.content_type,
             content_length: Some(len),
         })
     }
 
     async fn delete_object(&self, key: &str) -> Result<(), Error> {
-        self.container_client
-            .blob_client(key)
-            .delete()
-            .await
-            .map_err(|e| Error::Backend(format!("Azure delete failed: {e}")))?;
-        Ok(())
+        match self.container_client.blob_client(key).delete().await {
+            Ok(_) => Ok(()),
+            Err(e) if is_blob_not_found(&e) => Ok(()),
+            Err(e) => Err(Error::Backend(format!("Azure delete failed: {e}"))),
+        }
     }
 
     async fn exists(&self, key: &str) -> Result<bool, Error> {
@@ -142,17 +164,8 @@ impl StorageBackend for AzureBackend {
             .await
         {
             Ok(_) => Ok(true),
-            Err(e) => {
-                let msg = format!("{e:?}");
-                if msg.contains("BlobNotFound")
-                    || msg.contains("404")
-                    || msg.contains("ResourceNotFound")
-                {
-                    Ok(false)
-                } else {
-                    Err(Error::Backend(format!("Azure exists check failed: {e}")))
-                }
-            }
+            Err(e) if is_blob_not_found(&e) => Ok(false),
+            Err(e) => Err(Error::Backend(format!("Azure exists check failed: {e}"))),
         }
     }
 
@@ -164,13 +177,15 @@ impl StorageBackend for AzureBackend {
         &self,
         _key: &str,
         _content_type: &str,
+        _content_length: u64,
+        _content_disposition: Option<&str>,
         _expires_in_secs: u64,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, Vec<(String, String)>), Error> {
         Err(Error::PresignNotSupported)
     }
 
     fn public_url(&self, key: &str) -> String {
-        format!("{}/{key}", self.public_base_url)
+        format!("{}/{}", self.public_base_url, encode_key_path(key))
     }
 
     async fn test_connection(&self) -> Result<(), Error> {
@@ -183,5 +198,52 @@ impl StorageBackend for AzureBackend {
             .transpose()
             .map_err(|e| Error::Backend(format!("Azure connection test failed: {e}")))?;
         Ok(())
+    }
+}
+
+/// A 404 means the blob is missing unless Azure names another cause: `ContainerNotFound` is a
+/// configuration problem and must not look like a missing object. A 404 without an error code
+/// (a HEAD response has no body to carry one) is treated as a missing blob, as before 0.3.
+fn is_blob_not_found(e: &azure_storage::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::HttpResponse { status, error_code }
+            if u16::from(*status) == 404 && matches!(error_code.as_deref(), None | Some("BlobNotFound"))
+    )
+}
+
+fn download_error(key: &str, e: &azure_storage::Error) -> Error {
+    if is_blob_not_found(e) {
+        Error::NotFound(key.to_string())
+    } else {
+        Error::Backend(format!("Azure download failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_error(status: u16, code: Option<&str>) -> azure_storage::Error {
+        let status = status.try_into().expect("valid status");
+        ErrorKind::http_response(status, code.map(String::from)).into_error()
+    }
+
+    #[test]
+    fn only_a_missing_blob_is_not_found() {
+        assert!(is_blob_not_found(&http_error(404, Some("BlobNotFound"))));
+        assert!(!is_blob_not_found(&http_error(
+            404,
+            Some("ContainerNotFound")
+        )));
+        assert!(is_blob_not_found(&http_error(404, None)));
+        assert!(!is_blob_not_found(&http_error(403, Some("BlobNotFound"))));
+        assert!(!is_blob_not_found(
+            &ErrorKind::Other.into_error().context("BlobNotFound 404")
+        ));
+        assert!(matches!(
+            download_error("k", &http_error(404, Some("ContainerNotFound"))),
+            Error::Backend(_)
+        ));
     }
 }
